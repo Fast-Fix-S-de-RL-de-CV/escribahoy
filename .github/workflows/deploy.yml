@@ -11,6 +11,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[monitorserver-scripts-only]')
     name: SSH deploy to escribahoy.com
     runs-on: ubuntu-latest
     steps:
@@ -25,7 +26,7 @@ jobs:
           key: ${{ secrets.SERVER_SSH_KEY }}
           command_timeout: 20m
           script: |
-            set -e
+            set -eo pipefail
             cd /var/www/escribahoy
             echo "==> fetch"
             git fetch origin main
@@ -33,13 +34,15 @@ jobs:
             # (better-sqlite3 es nativo y se compiló a mano con gcc-toolset-12;
             #  un npm install ciego en cada deploy podría romperlo.)
             CHANGED="$(git diff --name-only HEAD origin/main || true)"
+            DRIVE=/usr/local/sbin/ff-deploy-drive
+            if echo "$CHANGED" | grep -qE '(^|/)package(-lock)?\.json$'; then
+              NATIVE=node_modules/better-sqlite3/build/Release/better_sqlite3.node
+              test -s "$NATIVE" && test ! -L "$NATIVE" || exit 1
+              BACKUP=$("$DRIVE" put escribahoy native file < "$NATIVE")
+              [[ "$BACKUP" =~ ^[a-f0-9]{32}$ ]] || exit 1
+            fi
             git reset --hard origin/main
             if echo "$CHANGED" | grep -qE '(^|/)package(-lock)?\.json$'; then
-              echo "==> deps cambiaron: npm install"
-              NATIVE=node_modules/better-sqlite3/build/Release/better_sqlite3.node
-              BACKUP=/root/escribahoy-backups/better_sqlite3.node
-              # Respalda el .node compilado a mano antes de que npm lo pueda pisar.
-              [ -f "$NATIVE" ] && cp -a "$NATIVE" "$BACKUP" || true
               npm install --no-audit --no-fund
               # Red de seguridad: si npm rompió/borró el módulo nativo, restáuralo.
               # (En este server better-sqlite3 no compila sin gcc-toolset-12, así que
@@ -47,7 +50,15 @@ jobs:
               if ! node -e "require('better-sqlite3')" 2>/dev/null; then
                 echo "==> better-sqlite3 quedó roto tras npm install: restaurando binario"
                 mkdir -p "$(dirname "$NATIVE")"
-                cp -a "$BACKUP" "$NATIVE"
+                /usr/bin/python3.11 -IB -c '
+            import os,sys,pathlib,subprocess
+            data=subprocess.check_output([sys.argv[1],"cat","escribahoy",sys.argv[2]])
+            if not data or len(data)>64*1024**2: sys.exit(1)
+            p=pathlib.Path(sys.argv[3])
+            tmp=p.with_suffix(".install-"+str(os.getpid()))
+            with tmp.open("xb") as f: f.write(data)
+            os.chmod(tmp,0o755)
+            os.replace(tmp,p)' "$DRIVE" "$BACKUP" "$NATIVE"
                 node -e "require('better-sqlite3'); console.log('==> binario nativo restaurado OK')"
               else
                 echo "==> better-sqlite3 carga correctamente"
